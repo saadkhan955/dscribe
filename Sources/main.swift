@@ -3,10 +3,66 @@ import SwiftUI
 import Combine
 import AVFoundation
 import ApplicationServices
+import ServiceManagement
+import CoreAudio
 
 // MARK: - Config
 
 struct Snippet { let trigger: String; let expansion: String }
+
+enum PromptPreset: String, CaseIterable, Identifiable {
+    case hinglish, formal, concise, technical
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .hinglish: return "Hinglish"
+        case .formal: return "Formal"
+        case .concise: return "Concise"
+        case .technical: return "Code / Technical"
+        }
+    }
+    var instruction: String {
+        switch self {
+        case .hinglish: return "Transcribe Hindi speech in Romanized Hinglish (Latin script) instead of Devanagari."
+        case .formal: return "Use a polished, formal tone with complete sentences and proper grammar."
+        case .concise: return "Be concise: tighten wordy phrasing while preserving the exact meaning."
+        case .technical: return "Preserve technical terms, code identifiers, camelCase/snake_case, and CLI flags literally."
+        }
+    }
+}
+
+struct AudioInputDevice: Identifiable, Hashable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+
+    static func list() -> [AudioInputDevice] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.compactMap { dev in
+            var streamAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                        mScope: kAudioObjectPropertyScopeInput,
+                                                        mElement: kAudioObjectPropertyElementMain)
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(dev, &streamAddr, 0, nil, &streamSize) == noErr, streamSize > 0 else { return nil }
+            func strProp(_ sel: AudioObjectPropertySelector) -> String? {
+                var pAddr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+                var ref: Unmanaged<CFString>?
+                var pSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+                guard AudioObjectGetPropertyData(dev, &pAddr, 0, nil, &pSize, &ref) == noErr, let cf = ref?.takeRetainedValue() else { return nil }
+                return cf as String
+            }
+            guard let uid = strProp(kAudioDevicePropertyDeviceUID), let name = strProp(kAudioDevicePropertyDeviceNameCFString) else { return nil }
+            return AudioInputDevice(id: dev, uid: uid, name: name)
+        }
+    }
+}
 
 struct Config {
     static let dir = NSHomeDirectory() + "/.dscribe"
@@ -62,6 +118,41 @@ struct Config {
             return Snippet(trigger: trigger, expansion: expansion)
         }
     }
+    /// ~/.dscribe/instructions.txt: custom prompt instructions; lines starting with # are ignored.
+    static var instructionsRaw: String {
+        get { (try? String(contentsOfFile: dir + "/instructions.txt", encoding: .utf8)) ?? "" }
+        set { ensureDir(); try? newValue.write(toFile: dir + "/instructions.txt", atomically: true, encoding: .utf8) }
+    }
+    static var instructions: String {
+        instructionsRaw.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.hasPrefix("#") }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// ~/.dscribe/profiles.txt: `AppName: instruction` per line; case-insensitive substring match against frontmost app.
+    static func profileInstruction(for appName: String?) -> String? {
+        guard let appName, !appName.isEmpty,
+              let s = try? String(contentsOfFile: dir + "/profiles.txt", encoding: .utf8) else { return nil }
+        let target = appName.lowercased()
+        let matches = s.split(separator: "\n").compactMap { line -> String? in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard !t.isEmpty, !t.hasPrefix("#"), let colon = t.firstIndex(of: ":") else { return nil }
+            let app = t[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let rule = t[t.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !app.isEmpty, !rule.isEmpty, target.contains(app) else { return nil }
+            return rule
+        }
+        return matches.isEmpty ? nil : matches.joined(separator: " ")
+    }
+    static var activePresets: Set<PromptPreset> {
+        get { Set((UserDefaults.standard.stringArray(forKey: "dscribe.presets") ?? []).compactMap(PromptPreset.init(rawValue:))) }
+        set { UserDefaults.standard.set(newValue.map(\.rawValue), forKey: "dscribe.presets") }
+    }
+    static var micUID: String {
+        get { UserDefaults.standard.string(forKey: "dscribe.micUID") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "dscribe.micUID") }
+    }
     /// Verbatim mode: keep every word (no filler removal or rephrasing). On if ~/.dscribe/verbatim exists or DSCRIBE_VERBATIM=1.
     static var verbatim: Bool { ProcessInfo.processInfo.environment["DSCRIBE_VERBATIM"] == "1" || FileManager.default.fileExists(atPath: dir + "/verbatim") }
     /// Transcripts of at most this many words skip the cleanup model (0 disables). DSCRIBE_SHORT_SKIP_WORDS overrides; default 2.
@@ -80,6 +171,14 @@ struct Config {
         let snip = dir + "/snippets.txt"
         if !FileManager.default.fileExists(atPath: snip) {
             try? "# Snippets: say the trigger and DScribe pastes the expansion. Expansions are never sent to the AI.\n# One per line: trigger => expansion. \\n in the expansion is a line break. Lines starting with # are ignored.\n# my calendly => https://calendly.com/your-name/30min\n# my address => 221B Baker Street\\nLondon NW1 6XE\n".write(toFile: snip, atomically: true, encoding: .utf8)
+        }
+        let inst = dir + "/instructions.txt"
+        if !FileManager.default.fileExists(atPath: inst) {
+            try? "# Custom prompt instructions for dictation (lines starting with # are ignored).\n# Example: Transcribe Hindi speech in Romanized Hinglish (Latin script) instead of Devanagari.\n".write(toFile: inst, atomically: true, encoding: .utf8)
+        }
+        let prof = dir + "/profiles.txt"
+        if !FileManager.default.fileExists(atPath: prof) {
+            try? "# Per-app prompt overrides: AppName: instruction (lines starting with # are ignored).\n# Example: WhatsApp: Use casual Hinglish.\n# Example: Mail: Use formal English.\n".write(toFile: prof, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -153,6 +252,15 @@ enum Gemini {
         if !sn.isEmpty {
             p += "\n- Snippets: when the speaker says one of these trigger phrases meaning \"insert it\", output the placeholder exactly as shown instead of the phrase (keep the rest of the text as usual):"
             for (i, s) in sn.enumerated() { p += "\n  \"\(s.trigger)\" -> {{snippet:\(i + 1)}}" }
+        }
+        var extra: [String] = PromptPreset.allCases.filter { Config.activePresets.contains($0) }.map(\.instruction)
+        let inst = Config.instructions
+        if !inst.isEmpty { extra.append(inst) }
+        if let appRule = Config.profileInstruction(for: appName) {
+            extra.append("For app \"\(appName ?? "")\": \(appRule)")
+        }
+        if !extra.isEmpty {
+            p += "\n- Additional user instructions (override conflicting rules above):\n" + extra.joined(separator: "\n")
         }
         if let c = context, !editing, !(c.before.isEmpty && c.after.isEmpty) {
             p += """
@@ -416,24 +524,25 @@ final class LiveSession {
 
     /// Ends the audio stream and returns the full raw transcript (nil if the live connection failed).
     func finish() async -> String? {
-        lock.lock(); ended = true
-        if ready { sendJSON(["realtimeInput": ["audioStreamEnd": true]]) }
-        lock.unlock()
+        lock.withLock {
+            ended = true
+            if ready { sendJSON(["realtimeInput": ["audioStreamEnd": true]]) }
+        }
         for _ in 0..<50 {   // up to 5s
-            lock.lock(); let done = finished || failed; lock.unlock()
+            let done = lock.withLock { finished || failed }
             if done { break }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
-        lock.lock()
-        let text = (finals + (interim.isEmpty ? [] : [interim])).filter { !$0.isEmpty }.joined(separator: " ")
-        let bad = failed && text.isEmpty
-        lock.unlock()
+        let (text, bad) = lock.withLock {
+            let t = (finals + (interim.isEmpty ? [] : [interim])).filter { !$0.isEmpty }.joined(separator: " ")
+            return (t, failed && t.isEmpty)
+        }
         task?.cancel(with: .normalClosure, reason: nil)
         return bad ? nil : text
     }
 
     /// Drops the session without waiting for a transcript (accidental taps).
-    func cancel() { lock.lock(); ended = true; lock.unlock(); task?.cancel(with: .normalClosure, reason: nil) }
+    func cancel() { lock.withLock { ended = true }; task?.cancel(with: .normalClosure, reason: nil) }
 }
 
 // MARK: - Recorder (16 kHz mono PCM16 WAV)
@@ -449,8 +558,12 @@ final class Recorder {
     private let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
 
     func start() throws {
-        lock.lock(); pcm = Data(); lock.unlock()
+        lock.withLock { pcm = Data() }
         let input = engine.inputNode
+        let uid = Config.micUID
+        if !uid.isEmpty, let dev = AudioInputDevice.list().first(where: { $0.uid == uid }) {
+            try? input.auAudioUnit.setDeviceID(dev.id)
+        }
         let fmt = input.outputFormat(forBus: 0)
         converter = AVAudioConverter(from: fmt, to: target)
         input.removeTap(onBus: 0)
@@ -471,7 +584,7 @@ final class Recorder {
             for k in 0..<n { peak = max(peak, abs(ch[0][k] == Int16.min ? Int16.max : ch[0][k])) }
             self.onLevel?(Float(peak) / 32767)
             let chunk = Data(bytes: ch[0], count: n * 2)
-            self.lock.lock(); self.pcm.append(chunk); self.lock.unlock()
+            self.lock.withLock { self.pcm.append(chunk) }
             self.onChunk?(chunk)
         }
         engine.prepare()
@@ -484,7 +597,7 @@ final class Recorder {
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         recording = false
-        lock.lock(); let d = pcm; lock.unlock()
+        let d = lock.withLock { pcm }
         return (Recorder.wav(pcm16: d), Double(d.count) / 2 / 16000)
     }
 
@@ -642,12 +755,42 @@ final class AppState: ObservableObject {
     @Published var saveHistory: Bool = UserDefaults.standard.object(forKey: "saveHistory") as? Bool ?? true { didSet { UserDefaults.standard.set(saveHistory, forKey: "saveHistory") } }
     @Published var hotkey: Hotkey = Hotkey.current { didSet { Hotkey.current = hotkey } }
     @Published var handsFreeEnabled: Bool = UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true { didSet { UserDefaults.standard.set(handsFreeEnabled, forKey: "handsFree") } }
+    @Published var activePresets: Set<PromptPreset> = Config.activePresets { didSet { Config.activePresets = activePresets } }
+    @Published var instructionsText: String = Config.instructionsRaw { didSet { Config.instructionsRaw = instructionsText } }
+    @Published var micUID: String = Config.micUID { didSet { Config.micUID = micUID } }
+    @Published var availableMics: [AudioInputDevice] = AudioInputDevice.list()
+    @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+    @Published var keyInput = ""
+    @Published var keyMsg = ""
+    @Published var tryText = ""
+    @Published var historyQuery = ""
+    @Published var confirmClear = false
     init() { history = saveHistory ? HistoryStore.load() : [] }
 
     func refresh() {
         keySource = Config.lookup()?.source
         mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         ax = AXIsProcessTrusted()
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+    func refreshMics() { availableMics = AudioInputDevice.list() }
+    func reloadInstructions() {
+        let disk = Config.instructionsRaw
+        if disk != instructionsText { instructionsText = disk }
+    }
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        } catch {
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+            lastError = "Launch at login: \(error.localizedDescription)"
+        }
+    }
+    func togglePreset(_ preset: PromptPreset) {
+        if activePresets.contains(preset) { activePresets.remove(preset) }
+        else { activePresets.insert(preset) }
     }
     func add(text: String, model: String, app: String? = nil) {
         let e = Entry(date: Date(), text: text, model: model, app: app)
@@ -679,11 +822,6 @@ struct StatusRow: View {
 
 struct MainView: View {
     @ObservedObject var st = AppState.shared
-    @State private var keyInput = ""
-    @State private var keyMsg = ""
-    @State private var tryText = ""
-    @State private var historyQuery = ""
-    @State private var confirmClear = false
     let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -707,12 +845,12 @@ struct MainView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         StatusRow(ok: st.keySource != nil, title: "Gemini API key",
                                   detail: st.keySource.map { "Found in \($0)" } ?? "Not found. Paste one below, or add export GEMINI_API_KEY=… to ~/.zshenv")
-                        if st.keySource == nil || !keyMsg.isEmpty {
+                        if st.keySource == nil || !st.keyMsg.isEmpty {
                             HStack {
-                                SecureField("Paste Gemini API key", text: $keyInput).textFieldStyle(.roundedBorder)
-                                Button("Save & Test") { saveKey() }.disabled(keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                                SecureField("Paste Gemini API key", text: $st.keyInput).textFieldStyle(.roundedBorder)
+                                Button("Save & Test") { saveKey() }.disabled(st.keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
                             }
-                            if !keyMsg.isEmpty { Text(keyMsg).font(.system(size: 11)).foregroundColor(keyMsg == "Key works ✓" ? .white : .red) }
+                            if !st.keyMsg.isEmpty { Text(st.keyMsg).font(.system(size: 11)).foregroundColor(st.keyMsg == "Key works ✓" ? .white : .red) }
                             Link("Get a free key at aistudio.google.com/apikey", destination: URL(string: "https://aistudio.google.com/apikey")!).font(.system(size: 11))
                         }
                         Divider()
@@ -728,20 +866,55 @@ struct MainView: View {
                     }.padding(6)
                 }
 
-                GroupBox(label: Text("Hotkey").font(.system(size: 12, weight: .semibold))) {
-                    VStack(alignment: .leading, spacing: 6) {
+                GroupBox(label: Text("Hotkey & Audio").font(.system(size: 12, weight: .semibold))) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Picker("Push-to-talk key", selection: $st.hotkey) {
                             ForEach(Hotkey.allCases) { Text($0.label).tag($0) }
                         }.pickerStyle(.menu)
-                            Toggle("Hands-free: double-tap to start, tap again to stop", isOn: $st.handsFreeEnabled).font(.system(size: 12))
-                        Text("Hold it, speak, release. Right-side keys avoid clashing with shortcuts.").font(.system(size: 11)).foregroundColor(.secondary)
+                        Toggle("Hands-free: double-tap to start, tap again to stop", isOn: $st.handsFreeEnabled).font(.system(size: 12))
+                        HStack {
+                            Picker("Microphone", selection: $st.micUID) {
+                                Text("System Default").tag("")
+                                ForEach(st.availableMics) { Text($0.name).tag($0.uid) }
+                            }.pickerStyle(.menu)
+                            Button { st.refreshMics() } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).help("Refresh audio devices")
+                        }
+                        Toggle("Launch DScribe at login", isOn: Binding(
+                            get: { st.launchAtLogin },
+                            set: { st.setLaunchAtLogin($0) }
+                        )).font(.system(size: 12))
+                        Text("Hold key, speak, release. Right-side keys avoid clashing with shortcuts.").font(.system(size: 11)).foregroundColor(.secondary)
+                    }.padding(6)
+                }
+
+                GroupBox(label: Text("Instructions & Presets").font(.system(size: 12, weight: .semibold))) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            ForEach(PromptPreset.allCases) { preset in
+                                let on = st.activePresets.contains(preset)
+                                Button(preset.title) { st.togglePreset(preset) }
+                                    .font(.system(size: 11, weight: .medium))
+                                    .padding(.horizontal, 8).padding(.vertical, 4)
+                                    .foregroundColor(on ? .black : .white)
+                                    .background(on ? Color.white : Color.white.opacity(0.12))
+                                    .clipShape(Capsule())
+                                    .buttonStyle(.plain)
+                            }
+                        }
+                        Text("Custom instructions (saved to ~/.dscribe/instructions.txt; lines starting with # are ignored):").font(.system(size: 11)).foregroundColor(.secondary)
+                        TextEditor(text: $st.instructionsText).font(.system(size: 12, design: .monospaced)).frame(height: 68)
+                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.gray.opacity(0.4)))
+                        HStack {
+                            Button("Edit Profiles…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/profiles.txt")) }
+                            Text("Per-app rules in ~/.dscribe/profiles.txt (e.g. WhatsApp: Use casual Hinglish)").font(.system(size: 10)).foregroundColor(.secondary)
+                        }
                     }.padding(6)
                 }
 
                 GroupBox(label: Text("Try it").font(.system(size: 12, weight: .semibold))) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Click in the box, then hold \(st.hotkey.short) and speak.").font(.system(size: 11)).foregroundColor(.secondary)
-                        TextEditor(text: $tryText).font(.system(size: 13)).frame(height: 80)
+                        TextEditor(text: $st.tryText).font(.system(size: 13)).frame(height: 80)
                             .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.gray.opacity(0.4)))
                         if let e = st.lastError { Text("Last error: \(e)").font(.system(size: 11)).foregroundColor(.red) }
                     }.padding(6)
@@ -751,9 +924,9 @@ struct MainView: View {
                     let hits = historyMatches
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            TextField("Search history", text: $historyQuery).textFieldStyle(.roundedBorder)
-                            Button("Clear…") { confirmClear = true }.disabled(st.history.isEmpty)
-                                .confirmationDialog("Delete all saved dictations?", isPresented: $confirmClear) {
+                            TextField("Search history", text: $st.historyQuery).textFieldStyle(.roundedBorder)
+                            Button("Clear…") { st.confirmClear = true }.disabled(st.history.isEmpty)
+                                .confirmationDialog("Delete all saved dictations?", isPresented: $st.confirmClear) {
                                     Button("Delete All", role: .destructive) { st.clearHistory() }
                                 }
                         }
@@ -778,8 +951,9 @@ struct MainView: View {
                 UpdatesBox()
 
                 HStack {
-                    Button("Edit Dictionary…") { NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
-                    Button("Edit Snippets…") { NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/snippets.txt")) }
+                    Button("Edit Dictionary…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+                    Button("Edit Snippets…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/snippets.txt")) }
+                    Button("Edit Instructions…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/instructions.txt")) }
                     Spacer()
                     Text("DScribe stays in your menu bar when this window is closed.").font(.system(size: 10)).foregroundColor(.secondary)
                 }
@@ -789,12 +963,12 @@ struct MainView: View {
         .background(Color(white: 0.05))
         .preferredColorScheme(.dark)
         .tint(.white)
-        .onAppear { st.refresh() }
+        .onAppear { st.refresh(); st.refreshMics(); st.reloadInstructions() }
         .onReceive(timer) { _ in st.refresh() }
     }
 
     /// Trimmed History search text.
-    private var historyQ: String { historyQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var historyQ: String { st.historyQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// Entries matching the History search, newest first. An empty search matches everything.
     private var historyMatches: [AppState.Entry] {
         let q = historyQ
@@ -809,8 +983,8 @@ struct MainView: View {
     }
 
     func saveKey() {
-        let k = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        keyMsg = "Testing…"
+        let k = st.keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        st.keyMsg = "Testing…"
         Task {
             let r = await Gemini.testKey(k)
             await MainActor.run {
@@ -819,8 +993,8 @@ struct MainView: View {
                     let path = Config.dir + "/api_key"
                     try? k.write(toFile: path, atomically: true, encoding: .utf8)
                     try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-                    keyMsg = "Key works ✓"; keyInput = ""; st.refresh()
-                } else { keyMsg = r }
+                    st.keyMsg = "Key works ✓"; st.keyInput = ""; st.refresh()
+                } else { st.keyMsg = r }
             }
         }
     }
@@ -1234,11 +1408,13 @@ final class HUD {
 
 // MARK: - App
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let recorder = Recorder()
     let hud = HUD()
     var item: NSStatusItem!
     var lastMenuItem: NSMenuItem!
+    var pasteLastMenuItem: NSMenuItem!
+    var retryLastMenuItem: NSMenuItem!
     var updateMenuItem: NSMenuItem!
     var updateWindow: NSWindow?
     var keyDown = false
@@ -1251,6 +1427,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var busy = false
     var frontApp: String?
     var focus: FocusContext.Snapshot? = nil
+    var lastWav: Data? = nil
+    var lastRaw: String? = nil
+    var lastApp: String? = nil
+    var lastContext: FocusContext.Snapshot? = nil
     var startedAt = Date()
     var live: LiveSession?
     var window: NSWindow?
@@ -1266,8 +1446,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         m.addItem(hotkeyMenuItem)
         lastMenuItem = NSMenuItem(title: "Last: —", action: #selector(copyLast), keyEquivalent: ""); lastMenuItem.target = self
         m.addItem(lastMenuItem)
+        pasteLastMenuItem = NSMenuItem(title: "Paste Last", action: #selector(pasteLast), keyEquivalent: ""); pasteLastMenuItem.target = self; pasteLastMenuItem.isEnabled = false
+        m.addItem(pasteLastMenuItem)
+        retryLastMenuItem = NSMenuItem(title: "Retry Last Cleanup", action: #selector(retryLast), keyEquivalent: ""); retryLastMenuItem.target = self; retryLastMenuItem.isEnabled = false
+        m.addItem(retryLastMenuItem)
         m.addItem(.separator())
         m.addItem(withTitle: "Edit Dictionary…", action: #selector(editDict), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Edit Snippets…", action: #selector(editSnippets), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Edit Instructions…", action: #selector(editInstructions), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Edit Profiles…", action: #selector(editProfiles), keyEquivalent: "").target = self
         m.addItem(withTitle: "Open Privacy Settings…", action: #selector(openPrivacy), keyEquivalent: "").target = self
         updateMenuItem = NSMenuItem(title: "Check for Updates…", action: #selector(updateAction), keyEquivalent: ""); updateMenuItem.target = self
         m.addItem(updateMenuItem)
@@ -1299,14 +1486,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             w.title = "DScribe"; w.isReleasedWhenClosed = false
+            w.delegate = self
             w.appearance = NSAppearance(named: .darkAqua)
             w.backgroundColor = NSColor(white: 0.05, alpha: 1)
             w.contentView = NSHostingView(rootView: MainView())
             w.center(); window = w
         }
         AppState.shared.refresh()
+        NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === window {
+            NSApp.setActivationPolicy(.accessory)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1417,11 +1612,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let app = frontApp
         let ctx = focus; focus = nil
         let ls = live; live = nil; recorder.onChunk = nil
+        lastWav = wav; lastRaw = nil; lastApp = app; lastContext = ctx
+        retryLastMenuItem.isEnabled = true
         Task {
             defer { self.busy = false; DispatchQueue.main.async { AppState.shared.phase = "Ready" } }
             do {
                 var text = "", model = "", edited = false
                 if let raw = await ls?.finish() {
+                    await MainActor.run { self.lastRaw = raw }
                     (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx)
                     model = "live+" + model
                 } else {   // live connection failed: fall back to batch audio upload
@@ -1437,6 +1635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     AppState.shared.add(text: shown, model: model, app: app)
                     self.lastMenuItem.title = "Last: " + String(shown.prefix(48))
                     self.lastMenuItem.representedObject = shown
+                    self.pasteLastMenuItem.isEnabled = true
                     self.hud.show(edited ? "Edited · \(model)" : "Done · \(model)", color: .systemGreen)
                     self.hud.hide(after: 0.9)
                 }
@@ -1496,7 +1695,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func copyLast() {
         if let t = lastMenuItem.representedObject as? String { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(t, forType: .string) }
     }
-    @objc func editDict() { NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+    @objc func pasteLast() {
+        if let t = lastMenuItem.representedObject as? String { Inserter.paste(t) }
+    }
+    @objc func retryLast() {
+        guard !busy, (lastRaw != nil || lastWav != nil) else { return }
+        busy = true
+        hud.show("Retrying…", color: .systemBlue)
+        AppState.shared.phase = "Retrying…"
+        let raw = lastRaw, wav = lastWav, app = lastApp ?? NSWorkspace.shared.frontmostApplication?.localizedName, ctx = lastContext
+        Task {
+            defer { self.busy = false; DispatchQueue.main.async { AppState.shared.phase = "Ready" } }
+            do {
+                var text = "", model = "", edited = false
+                if let raw {
+                    (text, model, edited) = await Gemini.cleanup(raw: raw, appName: app, context: ctx)
+                    model = "retry+" + model
+                } else if let wav {
+                    (text, model, edited) = try await Gemini.transcribe(wav: wav, appName: app, context: ctx)
+                    model = "retry+" + model
+                }
+                let (fText, fModel, fEdited) = (text, model, edited)
+                await MainActor.run {
+                    if fText.isEmpty { self.hud.show("No speech heard", color: .systemGray); self.hud.hide(after: 1.2); return }
+                    let out = fEdited ? fText : Gemini.spaced(fText, before: ctx?.before)
+                    Inserter.paste(out)
+                    let shown = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                    AppState.shared.add(text: shown, model: fModel, app: app)
+                    self.lastMenuItem.title = "Last: " + String(shown.prefix(48))
+                    self.lastMenuItem.representedObject = shown
+                    self.pasteLastMenuItem.isEnabled = true
+                    self.hud.show("Retried · \(fModel)", color: .systemGreen)
+                    self.hud.hide(after: 0.9)
+                }
+            } catch {
+                await MainActor.run {
+                    AppState.shared.lastError = "\(error)"
+                    self.hud.show("Retry failed", color: .systemOrange); self.hud.hide(after: 2.5)
+                }
+            }
+        }
+    }
+    @objc func editDict() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
+    @objc func editSnippets() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/snippets.txt")) }
+    @objc func editInstructions() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/instructions.txt")) }
+    @objc func editProfiles() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/profiles.txt")) }
     @objc func openPrivacy() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
