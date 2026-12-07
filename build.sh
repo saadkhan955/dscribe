@@ -6,7 +6,7 @@ VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' 
 APP=DScribe.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 for arch in arm64 x86_64; do
-  swiftc -O -target ${arch}-apple-macos13.0 -o ".build-$arch" Sources/main.swift 2>&1 | grep -E "error" || true
+  swiftc -O -target ${arch}-apple-macos13.0 -o ".build-$arch" Sources/*.swift
 done
 lipo -create .build-arm64 .build-x86_64 -output "$APP/Contents/MacOS/DScribe"
 rm -f .build-arm64 .build-x86_64
