@@ -8,7 +8,8 @@ import CoreAudio
 
 // MARK: - Config
 
-struct Snippet { let trigger: String; let expansion: String }
+struct Snippet: Identifiable, Hashable { let id = UUID(); let trigger: String; let expansion: String }
+struct AppProfile: Identifiable, Hashable { let id = UUID(); let app: String; let instruction: String }
 
 enum PromptPreset: String, CaseIterable, Identifiable {
     case hinglish, formal, concise, technical
@@ -106,6 +107,15 @@ struct Config {
         guard let s = try? String(contentsOfFile: dir + "/dictionary.txt", encoding: .utf8) else { return [] }
         return s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
+    static var dictionaryTerms: [String] {
+        dictionary.filter { !$0.hasPrefix("#") }
+    }
+    static func saveDictionary(_ terms: [String]) {
+        ensureDir()
+        let header = "# One term per line: names, jargon, product names to spell correctly\n"
+        let body = terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+        try? (header + (body.isEmpty ? "" : body + "\n")).write(toFile: dir + "/dictionary.txt", atomically: true, encoding: .utf8)
+    }
     /// ~/.dscribe/snippets.txt: one `trigger => expansion` per line; `\n` in the expansion is a line break; # comments.
     static var snippets: [Snippet] {
         guard let s = try? String(contentsOfFile: dir + "/snippets.txt", encoding: .utf8) else { return [] }
@@ -117,6 +127,12 @@ struct Config {
             guard !trigger.isEmpty, !expansion.isEmpty else { return nil }
             return Snippet(trigger: trigger, expansion: expansion)
         }
+    }
+    static func saveSnippets(_ list: [Snippet]) {
+        ensureDir()
+        let header = "# Snippets: say the trigger and DScribe pastes the expansion. Expansions are never sent to the AI.\n# One per line: trigger => expansion. \\n in the expansion is a line break. Lines starting with # are ignored.\n"
+        let body = list.map { "\($0.trigger) => \($0.expansion.replacingOccurrences(of: "\n", with: "\\n"))" }.joined(separator: "\n")
+        try? (header + (body.isEmpty ? "" : body + "\n")).write(toFile: dir + "/snippets.txt", atomically: true, encoding: .utf8)
     }
     /// ~/.dscribe/instructions.txt: custom prompt instructions; lines starting with # are ignored.
     static var instructionsRaw: String {
@@ -131,18 +147,27 @@ struct Config {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
     /// ~/.dscribe/profiles.txt: `AppName: instruction` per line; case-insensitive substring match against frontmost app.
-    static func profileInstruction(for appName: String?) -> String? {
-        guard let appName, !appName.isEmpty,
-              let s = try? String(contentsOfFile: dir + "/profiles.txt", encoding: .utf8) else { return nil }
-        let target = appName.lowercased()
-        let matches = s.split(separator: "\n").compactMap { line -> String? in
+    static var profiles: [AppProfile] {
+        guard let s = try? String(contentsOfFile: dir + "/profiles.txt", encoding: .utf8) else { return [] }
+        return s.split(separator: "\n").compactMap { line -> AppProfile? in
             let t = line.trimmingCharacters(in: .whitespaces)
             guard !t.isEmpty, !t.hasPrefix("#"), let colon = t.firstIndex(of: ":") else { return nil }
-            let app = t[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            let app = t[..<colon].trimmingCharacters(in: .whitespaces)
             let rule = t[t.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            guard !app.isEmpty, !rule.isEmpty, target.contains(app) else { return nil }
-            return rule
+            guard !app.isEmpty, !rule.isEmpty else { return nil }
+            return AppProfile(app: app, instruction: rule)
         }
+    }
+    static func saveProfiles(_ list: [AppProfile]) {
+        ensureDir()
+        let header = "# Per-app prompt overrides: AppName: instruction (lines starting with # are ignored).\n"
+        let body = list.map { "\($0.app): \($0.instruction)" }.joined(separator: "\n")
+        try? (header + (body.isEmpty ? "" : body + "\n")).write(toFile: dir + "/profiles.txt", atomically: true, encoding: .utf8)
+    }
+    static func profileInstruction(for appName: String?) -> String? {
+        guard let appName, !appName.isEmpty else { return nil }
+        let target = appName.lowercased()
+        let matches = profiles.filter { target.contains($0.app.lowercased()) }.map(\.instruction)
         return matches.isEmpty ? nil : matches.joined(separator: " ")
     }
     static var activePresets: Set<PromptPreset> {
@@ -739,6 +764,48 @@ enum HistoryStore {
 
 // MARK: - UI state
 
+enum NavTab: String, CaseIterable, Identifiable {
+    case overview, personalize, history, settings
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .overview: return "Overview"
+        case .personalize: return "Personalize"
+        case .history: return "History"
+        case .settings: return "Settings"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .overview: return "waveform.circle"
+        case .personalize: return "slider.horizontal.3"
+        case .history: return "clock.arrow.circlepath"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+enum PersonalizeTab: String, CaseIterable, Identifiable {
+    case instructions, dictionary, snippets, profiles
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .instructions: return "Instructions"
+        case .dictionary: return "Dictionary"
+        case .snippets: return "Snippets"
+        case .profiles: return "App Profiles"
+        }
+    }
+    var fileName: String {
+        switch self {
+        case .instructions: return "instructions.txt"
+        case .dictionary: return "dictionary.txt"
+        case .snippets: return "snippets.txt"
+        case .profiles: return "profiles.txt"
+        }
+    }
+}
+
 final class AppState: ObservableObject {
     static let shared = AppState()
     struct Entry: Identifiable, Codable {
@@ -746,6 +813,8 @@ final class AppState: ObservableObject {
         let date: Date; let text: String; let model: String; let app: String?
         enum CodingKeys: String, CodingKey { case date, text, model, app }
     }
+    @Published var selectedTab: NavTab = .overview
+    @Published var personalizeTab: PersonalizeTab = .instructions
     @Published var keySource: String? = nil
     @Published var mic = false
     @Published var ax = false
@@ -757,6 +826,14 @@ final class AppState: ObservableObject {
     @Published var handsFreeEnabled: Bool = UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true { didSet { UserDefaults.standard.set(handsFreeEnabled, forKey: "handsFree") } }
     @Published var activePresets: Set<PromptPreset> = Config.activePresets { didSet { Config.activePresets = activePresets } }
     @Published var instructionsText: String = Config.instructionsRaw { didSet { Config.instructionsRaw = instructionsText } }
+    @Published var dictionaryTerms: [String] = Config.dictionaryTerms
+    @Published var snippetItems: [Snippet] = Config.snippets
+    @Published var profileItems: [AppProfile] = Config.profiles
+    @Published var newTerm = ""
+    @Published var newTrigger = ""
+    @Published var newExpansion = ""
+    @Published var newProfileApp = ""
+    @Published var newProfileRule = ""
     @Published var micUID: String = Config.micUID { didSet { Config.micUID = micUID } }
     @Published var availableMics: [AudioInputDevice] = AudioInputDevice.list()
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
@@ -774,9 +851,49 @@ final class AppState: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
     func refreshMics() { availableMics = AudioInputDevice.list() }
-    func reloadInstructions() {
-        let disk = Config.instructionsRaw
-        if disk != instructionsText { instructionsText = disk }
+    func reloadPersonalization() {
+        let diskInst = Config.instructionsRaw
+        if diskInst != instructionsText { instructionsText = diskInst }
+        dictionaryTerms = Config.dictionaryTerms
+        snippetItems = Config.snippets
+        profileItems = Config.profiles
+    }
+    func addTerm() {
+        let t = newTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        if !dictionaryTerms.contains(t) {
+            dictionaryTerms.append(t)
+            Config.saveDictionary(dictionaryTerms)
+        }
+        newTerm = ""
+    }
+    func removeTerm(_ term: String) {
+        dictionaryTerms.removeAll { $0 == term }
+        Config.saveDictionary(dictionaryTerms)
+    }
+    func addSnippet() {
+        let tr = newTrigger.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ex = newExpansion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tr.isEmpty, !ex.isEmpty else { return }
+        snippetItems.append(Snippet(trigger: tr, expansion: ex))
+        Config.saveSnippets(snippetItems)
+        newTrigger = ""; newExpansion = ""
+    }
+    func removeSnippet(_ id: UUID) {
+        snippetItems.removeAll { $0.id == id }
+        Config.saveSnippets(snippetItems)
+    }
+    func addProfile() {
+        let app = newProfileApp.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rule = newProfileRule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !app.isEmpty, !rule.isEmpty else { return }
+        profileItems.append(AppProfile(app: app, instruction: rule))
+        Config.saveProfiles(profileItems)
+        newProfileApp = ""; newProfileRule = ""
+    }
+    func removeProfile(_ id: UUID) {
+        profileItems.removeAll { $0.id == id }
+        Config.saveProfiles(profileItems)
     }
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
@@ -803,19 +920,53 @@ final class AppState: ObservableObject {
     var ready: Bool { keySource != nil && mic && ax }
 }
 
+struct VisualEffectView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    let blendingMode: NSVisualEffectView.BlendingMode
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = material; v.blendingMode = blendingMode; v.state = .active
+        return v
+    }
+    func updateNSView(_ v: NSVisualEffectView, context: Context) {
+        v.material = material; v.blendingMode = blendingMode
+    }
+}
+
+struct CardSection<Content: View>: View {
+    let title: String
+    var trailing: AnyView? = nil
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(.primary)
+                Spacer()
+                if let trailing { trailing }
+            }
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(0.04))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
 struct StatusRow: View {
     let ok: Bool; let title: String; let detail: String
     var action: (title: String, run: () -> Void)? = nil
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .foregroundColor(ok ? .white : .gray).font(.system(size: 18))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 13, weight: .semibold))
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundColor(ok ? .green : .orange).font(.system(size: 16))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 13, weight: .medium))
                 Text(detail).font(.system(size: 11)).foregroundColor(.secondary)
             }
             Spacer()
-            if !ok, let a = action { Button(a.title, action: a.run) }
+            if !ok, let a = action { Button(a.title, action: a.run).controlSize(.small) }
         }
     }
 }
@@ -825,23 +976,112 @@ struct MainView: View {
     let timer = Timer.publish(every: 1.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
+        HStack(spacing: 0) {
+            sidebar
+            Divider().opacity(0.35)
+            detailArea
+        }
+        .frame(minWidth: 660, minHeight: 500)
+        .background(Color(white: 0.06))
+        .preferredColorScheme(.dark)
+        .tint(.white)
+        .onAppear { st.refresh(); st.refreshMics(); st.reloadPersonalization() }
+        .onReceive(timer) { _ in st.refresh() }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30).clipShape(RoundedRectangle(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("DScribe").font(.system(size: 14, weight: .bold))
+                    Text("v\(Updater.currentVersion)").font(.system(size: 10)).foregroundColor(.secondary)
+                }
+            }
+            .padding(.top, 28)
+            .padding(.horizontal, 12)
+
+            VStack(spacing: 4) {
+                ForEach(NavTab.allCases) { tab in
+                    let active = st.selectedTab == tab
+                    Button {
+                        st.selectedTab = tab
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: tab.icon).font(.system(size: 13, weight: .medium)).frame(width: 18)
+                            Text(tab.title).font(.system(size: 13, weight: active ? .semibold : .regular))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .foregroundColor(active ? .white : .secondary)
+                        .background(active ? Color.white.opacity(0.11) : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle().fill(st.ready ? Color.green : Color.orange).frame(width: 7, height: 7)
+                    Text(st.ready ? st.phase : "Setup needed").font(.system(size: 11, weight: .medium))
+                }
+                Text("Hold \(st.hotkey.short) to dictate").font(.system(size: 10)).foregroundColor(.secondary)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.white.opacity(0.04))
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.white.opacity(0.07), lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 12)
+        }
+        .frame(width: 178)
+        .background(VisualEffectView(material: .sidebar, blendingMode: .withinWindow))
+    }
+
+    private var detailArea: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 12) {
-                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 48, height: 48)
-                    VStack(alignment: .leading) {
-                        Text("DScribe").font(.system(size: 22, weight: .bold))
-                        Text("Hold \(st.hotkey.short), speak, release.").font(.system(size: 12)).foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Text(st.ready ? st.phase : "Setup needed")
-                        .font(.system(size: 11, weight: .semibold)).padding(.horizontal, 10).padding(.vertical, 4)
-                        .foregroundColor(st.ready ? .black : .white)
-                        .background(st.ready ? Color.white : Color.white.opacity(0.14))
-                        .clipShape(Capsule())
+                switch st.selectedTab {
+                case .overview: overviewTab
+                case .personalize: personalizeTab
+                case .history: historyTab
+                case .settings: settingsTab
                 }
+            }
+            .padding(24)
+            .padding(.top, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
-                GroupBox(label: Text("Setup").font(.system(size: 12, weight: .semibold))) {
+    private var overviewTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Overview").font(.system(size: 20, weight: .bold))
+                    Text("Hold \(st.hotkey.short), speak, release — text pastes at your cursor.").font(.system(size: 12)).foregroundColor(.secondary)
+                }
+                Spacer()
+            }
+
+            if st.ready {
+                CardSection(title: "Status") {
+                    HStack(spacing: 10) {
+                        statusPill(ok: true, text: "API Key")
+                        statusPill(ok: true, text: "Microphone")
+                        statusPill(ok: true, text: "Accessibility")
+                        Spacer()
+                        Text(st.keySource ?? "").font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                }
+            } else {
+                CardSection(title: "Setup Required") {
                     VStack(alignment: .leading, spacing: 10) {
                         StatusRow(ok: st.keySource != nil, title: "Gemini API key",
                                   detail: st.keySource.map { "Found in \($0)" } ?? "Not found. Paste one below, or add export GEMINI_API_KEY=… to ~/.zshenv")
@@ -850,121 +1090,316 @@ struct MainView: View {
                                 SecureField("Paste Gemini API key", text: $st.keyInput).textFieldStyle(.roundedBorder)
                                 Button("Save & Test") { saveKey() }.disabled(st.keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
                             }
-                            if !st.keyMsg.isEmpty { Text(st.keyMsg).font(.system(size: 11)).foregroundColor(st.keyMsg == "Key works ✓" ? .white : .red) }
+                            if !st.keyMsg.isEmpty { Text(st.keyMsg).font(.system(size: 11)).foregroundColor(st.keyMsg == "Key works ✓" ? .green : .red) }
                             Link("Get a free key at aistudio.google.com/apikey", destination: URL(string: "https://aistudio.google.com/apikey")!).font(.system(size: 11))
                         }
-                        Divider()
+                        Divider().opacity(0.3)
                         StatusRow(ok: st.mic, title: "Microphone", detail: st.mic ? "Allowed" : "Needed to hear you",
                                   action: ("Allow", { AVCaptureDevice.requestAccess(for: .audio) { _ in
                                       DispatchQueue.main.async { AppState.shared.refresh() } }
                                       NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!) }))
-                        Divider()
+                        Divider().opacity(0.3)
                         StatusRow(ok: st.ax, title: "Accessibility", detail: st.ax ? "Allowed" : "Needed to detect the hotkey and paste text",
                                   action: ("Open Settings", {
                                       let o = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
                                       _ = AXIsProcessTrustedWithOptions(o) }))
-                    }.padding(6)
+                    }
                 }
+            }
 
-                GroupBox(label: Text("Hotkey & Audio").font(.system(size: 12, weight: .semibold))) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Picker("Push-to-talk key", selection: $st.hotkey) {
-                            ForEach(Hotkey.allCases) { Text($0.label).tag($0) }
-                        }.pickerStyle(.menu)
-                        Toggle("Hands-free: double-tap to start, tap again to stop", isOn: $st.handsFreeEnabled).font(.system(size: 12))
-                        HStack {
-                            Picker("Microphone", selection: $st.micUID) {
-                                Text("System Default").tag("")
-                                ForEach(st.availableMics) { Text($0.name).tag($0.uid) }
-                            }.pickerStyle(.menu)
-                            Button { st.refreshMics() } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).help("Refresh audio devices")
-                        }
-                        Toggle("Launch DScribe at login", isOn: Binding(
-                            get: { st.launchAtLogin },
-                            set: { st.setLaunchAtLogin($0) }
-                        )).font(.system(size: 12))
-                        Text("Hold key, speak, release. Right-side keys avoid clashing with shortcuts.").font(.system(size: 11)).foregroundColor(.secondary)
-                    }.padding(6)
+            CardSection(title: "Quick Presets", trailing: AnyView(
+                Button("Customize…") { st.selectedTab = .personalize; st.personalizeTab = .instructions }.font(.system(size: 11)).buttonStyle(.link)
+            )) {
+                HStack(spacing: 8) {
+                    ForEach(PromptPreset.allCases) { preset in
+                        let on = st.activePresets.contains(preset)
+                        Button(preset.title) { st.togglePreset(preset) }
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10).padding(.vertical, 5)
+                            .foregroundColor(on ? .black : .white)
+                            .background(on ? Color.white : Color.white.opacity(0.10))
+                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
+                    }
                 }
+            }
 
-                GroupBox(label: Text("Instructions & Presets").font(.system(size: 12, weight: .semibold))) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            ForEach(PromptPreset.allCases) { preset in
-                                let on = st.activePresets.contains(preset)
-                                Button(preset.title) { st.togglePreset(preset) }
-                                    .font(.system(size: 11, weight: .medium))
-                                    .padding(.horizontal, 8).padding(.vertical, 4)
-                                    .foregroundColor(on ? .black : .white)
-                                    .background(on ? Color.white : Color.white.opacity(0.12))
-                                    .clipShape(Capsule())
-                                    .buttonStyle(.plain)
-                            }
-                        }
-                        Text("Custom instructions (saved to ~/.dscribe/instructions.txt; lines starting with # are ignored):").font(.system(size: 11)).foregroundColor(.secondary)
-                        TextEditor(text: $st.instructionsText).font(.system(size: 12, design: .monospaced)).frame(height: 68)
-                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.gray.opacity(0.4)))
-                        HStack {
-                            Button("Edit Profiles…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/profiles.txt")) }
-                            Text("Per-app rules in ~/.dscribe/profiles.txt (e.g. WhatsApp: Use casual Hinglish)").font(.system(size: 10)).foregroundColor(.secondary)
-                        }
-                    }.padding(6)
+            CardSection(title: "Try It") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Click inside the box, then hold \(st.hotkey.short) and speak.").font(.system(size: 11)).foregroundColor(.secondary)
+                    TextEditor(text: $st.tryText).font(.system(size: 13)).frame(height: 110)
+                        .padding(6)
+                        .background(Color.black.opacity(0.28))
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.1), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    if let e = st.lastError { Text("Last error: \(e)").font(.system(size: 11)).foregroundColor(.red) }
                 }
-
-                GroupBox(label: Text("Try it").font(.system(size: 12, weight: .semibold))) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Click in the box, then hold \(st.hotkey.short) and speak.").font(.system(size: 11)).foregroundColor(.secondary)
-                        TextEditor(text: $st.tryText).font(.system(size: 13)).frame(height: 80)
-                            .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.gray.opacity(0.4)))
-                        if let e = st.lastError { Text("Last error: \(e)").font(.system(size: 11)).foregroundColor(.red) }
-                    }.padding(6)
-                }
-
-                GroupBox(label: Text("History").font(.system(size: 12, weight: .semibold))) {
-                    let hits = historyMatches
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            TextField("Search history", text: $st.historyQuery).textFieldStyle(.roundedBorder)
-                            Button("Clear…") { st.confirmClear = true }.disabled(st.history.isEmpty)
-                                .confirmationDialog("Delete all saved dictations?", isPresented: $st.confirmClear) {
-                                    Button("Delete All", role: .destructive) { st.clearHistory() }
-                                }
-                        }
-                        if st.history.isEmpty { Text("Your dictations will show up here.").font(.system(size: 11)).foregroundColor(.secondary) }
-                        else if hits.isEmpty { Text("No matches.").font(.system(size: 11)).foregroundColor(.secondary) }
-                        ForEach(hits.prefix(historyQ.isEmpty ? 15 : 50)) { e in
-                            HStack(alignment: .top) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(e.text).font(.system(size: 12)).textSelection(.enabled)
-                                    Text(historyMeta(e)).font(.system(size: 10)).foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.text, forType: .string) } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless)
-                            }
-                        }
-                        if !historyQ.isEmpty { Text("\(hits.count) of \(st.history.count)").font(.system(size: 10)).foregroundColor(.secondary) }
-                        Toggle("Save history to ~/.dscribe/history.jsonl", isOn: $st.saveHistory).font(.system(size: 12))
-                        Text("Stays on this Mac.").font(.system(size: 11)).foregroundColor(.secondary)
-                    }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                UpdatesBox()
-
-                HStack {
-                    Button("Edit Dictionary…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
-                    Button("Edit Snippets…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/snippets.txt")) }
-                    Button("Edit Instructions…") { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/instructions.txt")) }
-                    Spacer()
-                    Text("DScribe stays in your menu bar when this window is closed.").font(.system(size: 10)).foregroundColor(.secondary)
-                }
-            }.padding(20)
+            }
         }
-        .frame(minWidth: 480, minHeight: 560)
-        .background(Color(white: 0.05))
-        .preferredColorScheme(.dark)
-        .tint(.white)
-        .onAppear { st.refresh(); st.refreshMics(); st.reloadInstructions() }
-        .onReceive(timer) { _ in st.refresh() }
+    }
+
+    private func statusPill(ok: Bool, text: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size: 11)).foregroundColor(ok ? .green : .orange)
+            Text(text).font(.system(size: 11, weight: .medium))
+        }
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(Color.white.opacity(0.06))
+        .clipShape(Capsule())
+    }
+
+    private var personalizeTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Personalize").font(.system(size: 20, weight: .bold))
+                    Text("Rules, dictionary, snippets, and per-app behavior.").font(.system(size: 12)).foregroundColor(.secondary)
+                }
+                Spacer()
+                Button {
+                    Config.ensureDir()
+                    NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/" + st.personalizeTab.fileName))
+                } label: {
+                    Label("Open File", systemImage: "doc.text")
+                        .font(.system(size: 11))
+                }
+                .controlSize(.small)
+            }
+
+            Picker("", selection: $st.personalizeTab) {
+                ForEach(PersonalizeTab.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+
+            switch st.personalizeTab {
+            case .instructions: instructionsPanel
+            case .dictionary: dictionaryPanel
+            case .snippets: snippetsPanel
+            case .profiles: profilesPanel
+            }
+        }
+    }
+
+    private var instructionsPanel: some View {
+        CardSection(title: "Prompt Instructions & Presets") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    ForEach(PromptPreset.allCases) { preset in
+                        let on = st.activePresets.contains(preset)
+                        Button(preset.title) { st.togglePreset(preset) }
+                            .font(.system(size: 11, weight: .medium))
+                            .padding(.horizontal, 9).padding(.vertical, 5)
+                            .foregroundColor(on ? .black : .white)
+                            .background(on ? Color.white : Color.white.opacity(0.10))
+                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
+                    }
+                }
+                Text("Custom instructions (saved automatically to ~/.dscribe/instructions.txt; lines starting with # are ignored):").font(.system(size: 11)).foregroundColor(.secondary)
+                TextEditor(text: $st.instructionsText).font(.system(size: 12, design: .monospaced)).frame(height: 150)
+                    .padding(6)
+                    .background(Color.black.opacity(0.28))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.1), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    private var dictionaryPanel: some View {
+        CardSection(title: "Personal Dictionary (\(st.dictionaryTerms.count))") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    TextField("Add term, name, or jargon (e.g. GitHub, Kubernetes)", text: $st.newTerm)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { st.addTerm() }
+                    Button("Add") { st.addTerm() }
+                        .disabled(st.newTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if st.dictionaryTerms.isEmpty {
+                    Text("No custom terms yet. Add names or technical jargon so DScribe spells them accurately.").font(.system(size: 11)).foregroundColor(.secondary)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(st.dictionaryTerms, id: \.self) { term in
+                            HStack {
+                                Text(term).font(.system(size: 12, weight: .medium))
+                                Spacer()
+                                Button { st.removeTerm(term) } label: {
+                                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                                }.buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var snippetsPanel: some View {
+        CardSection(title: "Voice Snippets (\(st.snippetItems.count))") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    TextField("Trigger (e.g. my email)", text: $st.newTrigger).textFieldStyle(.roundedBorder).frame(maxWidth: 160)
+                    TextField("Expansion (e.g. you@example.com)", text: $st.newExpansion).textFieldStyle(.roundedBorder)
+                        .onSubmit { st.addSnippet() }
+                    Button("Add") { st.addSnippet() }
+                        .disabled(st.newTrigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || st.newExpansion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if st.snippetItems.isEmpty {
+                    Text("Say a trigger phrase and DScribe pastes the expansion locally without sending it to AI.").font(.system(size: 11)).foregroundColor(.secondary)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(st.snippetItems) { s in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(s.trigger).font(.system(size: 12, weight: .semibold)).foregroundColor(.white)
+                                Text("→").font(.system(size: 12)).foregroundColor(.secondary)
+                                Text(s.expansion).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(2)
+                                Spacer()
+                                Button { st.removeSnippet(s.id) } label: {
+                                    Image(systemName: "trash").font(.system(size: 11)).foregroundColor(.secondary)
+                                }.buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var profilesPanel: some View {
+        CardSection(title: "Per-App Profiles (\(st.profileItems.count))") {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    TextField("App (e.g. WhatsApp)", text: $st.newProfileApp).textFieldStyle(.roundedBorder).frame(maxWidth: 150)
+                    TextField("Instruction (e.g. Use casual Hinglish)", text: $st.newProfileRule).textFieldStyle(.roundedBorder)
+                        .onSubmit { st.addProfile() }
+                    Button("Add") { st.addProfile() }
+                        .disabled(st.newProfileApp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || st.newProfileRule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if st.profileItems.isEmpty {
+                    Text("Match the frontmost app name to apply custom tone or language rules automatically.").font(.system(size: 11)).foregroundColor(.secondary)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(st.profileItems) { p in
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(p.app).font(.system(size: 11, weight: .semibold))
+                                    .padding(.horizontal, 7).padding(.vertical, 2)
+                                    .background(Color.white.opacity(0.12)).clipShape(Capsule())
+                                Text(p.instruction).font(.system(size: 12)).foregroundColor(.secondary)
+                                Spacer()
+                                Button { st.removeProfile(p.id) } label: {
+                                    Image(systemName: "trash").font(.system(size: 11)).foregroundColor(.secondary)
+                                }.buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var historyTab: some View {
+        let hits = historyMatches
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("History").font(.system(size: 20, weight: .bold))
+                    Text("Stored locally in ~/.dscribe/history.jsonl.").font(.system(size: 12)).foregroundColor(.secondary)
+                }
+                Spacer()
+                Toggle("Save history", isOn: $st.saveHistory).toggleStyle(.switch).font(.system(size: 12))
+            }
+
+            HStack {
+                TextField("Search dictations…", text: $st.historyQuery).textFieldStyle(.roundedBorder)
+                Button("Clear…") { st.confirmClear = true }.disabled(st.history.isEmpty)
+                    .confirmationDialog("Delete all saved dictations?", isPresented: $st.confirmClear) {
+                        Button("Delete All", role: .destructive) { st.clearHistory() }
+                    }
+            }
+
+            if st.history.isEmpty {
+                CardSection(title: "Recent Dictations") {
+                    Text("Your dictations will show up here.").font(.system(size: 12)).foregroundColor(.secondary)
+                }
+            } else if hits.isEmpty {
+                CardSection(title: "No Matches") {
+                    Text("Try a different search term.").font(.system(size: 12)).foregroundColor(.secondary)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(hits.prefix(historyQ.isEmpty ? 30 : 80)) { e in
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(e.text).font(.system(size: 12.5)).textSelection(.enabled)
+                                Text(historyMeta(e)).font(.system(size: 10.5)).foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(e.text, forType: .string) } label: {
+                                Image(systemName: "doc.on.doc").font(.system(size: 12)).foregroundColor(.secondary)
+                            }.buttonStyle(.plain).help("Copy")
+                        }
+                        .padding(12)
+                        .background(Color.white.opacity(0.04))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.07), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+    }
+
+    private var settingsTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Settings").font(.system(size: 20, weight: .bold))
+                Text("Hotkey, audio input, startup, and updates.").font(.system(size: 12)).foregroundColor(.secondary)
+            }
+
+            CardSection(title: "Hotkey & Audio") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Picker("Push-to-talk key", selection: $st.hotkey) {
+                        ForEach(Hotkey.allCases) { Text($0.label).tag($0) }
+                    }.pickerStyle(.menu)
+                    Toggle("Hands-free: double-tap to start, tap again to stop", isOn: $st.handsFreeEnabled).font(.system(size: 12))
+                    HStack {
+                        Picker("Microphone", selection: $st.micUID) {
+                            Text("System Default").tag("")
+                            ForEach(st.availableMics) { Text($0.name).tag($0.uid) }
+                        }.pickerStyle(.menu)
+                        Button { st.refreshMics() } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(.borderless).help("Refresh audio devices")
+                    }
+                    Toggle("Launch DScribe at login", isOn: Binding(
+                        get: { st.launchAtLogin },
+                        set: { st.setLaunchAtLogin($0) }
+                    )).font(.system(size: 12))
+                }
+            }
+
+            if st.keySource != nil {
+                CardSection(title: "Gemini API Key") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Using key from \(st.keySource ?? "")").font(.system(size: 11)).foregroundColor(.secondary)
+                        HStack {
+                            SecureField("Replace Gemini API key", text: $st.keyInput).textFieldStyle(.roundedBorder)
+                            Button("Save & Test") { saveKey() }.disabled(st.keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        if !st.keyMsg.isEmpty { Text(st.keyMsg).font(.system(size: 11)).foregroundColor(st.keyMsg == "Key works ✓" ? .green : .red) }
+                    }
+                }
+            }
+
+            UpdatesBox()
+        }
     }
 
     /// Trimmed History search text.
@@ -1262,7 +1697,7 @@ final class Updater: ObservableObject {
 struct UpdatesBox: View {
     @ObservedObject var u = Updater.shared
     var body: some View {
-        GroupBox(label: Text("Updates").font(.system(size: 12, weight: .semibold))) {
+        CardSection(title: "Updates") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1285,7 +1720,7 @@ struct UpdatesBox: View {
                 }
                 Toggle("Check for updates automatically", isOn: $u.autoCheck).font(.system(size: 12))
                 Toggle("Install updates silently (no popup)", isOn: $u.autoInstall).font(.system(size: 12)).disabled(!u.autoCheck)
-            }.padding(6)
+            }
         }
     }
     var busy: Bool {
@@ -1483,16 +1918,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     @objc func showWindow() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
-                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-            w.title = "DScribe"; w.isReleasedWhenClosed = false
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 540),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            w.title = "DScribe"; w.titleVisibility = .hidden; w.titlebarAppearsTransparent = true
+            w.isReleasedWhenClosed = false
             w.delegate = self
             w.appearance = NSAppearance(named: .darkAqua)
-            w.backgroundColor = NSColor(white: 0.05, alpha: 1)
+            w.backgroundColor = NSColor(white: 0.06, alpha: 1)
             w.contentView = NSHostingView(rootView: MainView())
             w.center(); window = w
         }
         AppState.shared.refresh()
+        AppState.shared.reloadPersonalization()
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -1736,10 +2173,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
-    @objc func editDict() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/dictionary.txt")) }
-    @objc func editSnippets() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/snippets.txt")) }
-    @objc func editInstructions() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/instructions.txt")) }
-    @objc func editProfiles() { Config.ensureDir(); NSWorkspace.shared.open(URL(fileURLWithPath: Config.dir + "/profiles.txt")) }
+    private func openPersonalize(_ tab: PersonalizeTab) {
+        AppState.shared.selectedTab = .personalize
+        AppState.shared.personalizeTab = tab
+        showWindow()
+    }
+    @objc func editDict() { openPersonalize(.dictionary) }
+    @objc func editSnippets() { openPersonalize(.snippets) }
+    @objc func editInstructions() { openPersonalize(.instructions) }
+    @objc func editProfiles() { openPersonalize(.profiles) }
     @objc func openPrivacy() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
