@@ -11,20 +11,37 @@ import CoreAudio
 struct Snippet: Identifiable, Hashable { let id = UUID(); let trigger: String; let expansion: String }
 struct AppProfile: Identifiable, Hashable { let id = UUID(); let app: String; let instruction: String }
 
-enum PromptPreset: String, CaseIterable, Identifiable {
-    case hinglish, formal, concise, technical
+enum ScriptMode: String, CaseIterable, Identifiable {
+    case auto, hinglish
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .auto: return "Auto"
         case .hinglish: return "Hinglish"
-        case .formal: return "Formal"
-        case .concise: return "Concise"
-        case .technical: return "Code / Technical"
         }
     }
-    var instruction: String {
+    var instruction: String? {
         switch self {
+        case .auto: return nil
         case .hinglish: return "Transcribe Hindi speech in Romanized Hinglish (Latin script) instead of Devanagari."
+        }
+    }
+}
+
+enum StyleMode: String, CaseIterable, Identifiable {
+    case natural, formal, concise, technical
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .natural: return "Natural"
+        case .formal: return "Formal"
+        case .concise: return "Concise"
+        case .technical: return "Technical"
+        }
+    }
+    var instruction: String? {
+        switch self {
+        case .natural: return nil
         case .formal: return "Use a polished, formal tone with complete sentences and proper grammar."
         case .concise: return "Be concise: tighten wordy phrasing while preserving the exact meaning."
         case .technical: return "Preserve technical terms, code identifiers, camelCase/snake_case, and CLI flags literally."
@@ -170,9 +187,22 @@ struct Config {
         let matches = profiles.filter { target.contains($0.app.lowercased()) }.map(\.instruction)
         return matches.isEmpty ? nil : matches.joined(separator: " ")
     }
-    static var activePresets: Set<PromptPreset> {
-        get { Set((UserDefaults.standard.stringArray(forKey: "dscribe.presets") ?? []).compactMap(PromptPreset.init(rawValue:))) }
-        set { UserDefaults.standard.set(newValue.map(\.rawValue), forKey: "dscribe.presets") }
+    static var scriptMode: ScriptMode {
+        get {
+            if let s = UserDefaults.standard.string(forKey: "dscribe.scriptMode"), let m = ScriptMode(rawValue: s) { return m }
+            let legacy = UserDefaults.standard.stringArray(forKey: "dscribe.presets") ?? []
+            return legacy.contains("hinglish") ? .hinglish : .auto
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "dscribe.scriptMode") }
+    }
+    static var styleMode: StyleMode {
+        get {
+            if let s = UserDefaults.standard.string(forKey: "dscribe.styleMode"), let m = StyleMode(rawValue: s) { return m }
+            let legacy = UserDefaults.standard.stringArray(forKey: "dscribe.presets") ?? []
+            for m in [StyleMode.formal, .concise, .technical] where legacy.contains(m.rawValue) { return m }
+            return .natural
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "dscribe.styleMode") }
     }
     static var micUID: String {
         get { UserDefaults.standard.string(forKey: "dscribe.micUID") ?? "" }
@@ -278,7 +308,9 @@ enum Gemini {
             p += "\n- Snippets: when the speaker says one of these trigger phrases meaning \"insert it\", output the placeholder exactly as shown instead of the phrase (keep the rest of the text as usual):"
             for (i, s) in sn.enumerated() { p += "\n  \"\(s.trigger)\" -> {{snippet:\(i + 1)}}" }
         }
-        var extra: [String] = PromptPreset.allCases.filter { Config.activePresets.contains($0) }.map(\.instruction)
+        var extra: [String] = []
+        if let s = Config.scriptMode.instruction { extra.append(s) }
+        if let st = Config.styleMode.instruction { extra.append(st) }
         let inst = Config.instructions
         if !inst.isEmpty { extra.append(inst) }
         if let appRule = Config.profileInstruction(for: appName) {
@@ -824,7 +856,8 @@ final class AppState: ObservableObject {
     @Published var saveHistory: Bool = UserDefaults.standard.object(forKey: "saveHistory") as? Bool ?? true { didSet { UserDefaults.standard.set(saveHistory, forKey: "saveHistory") } }
     @Published var hotkey: Hotkey = Hotkey.current { didSet { Hotkey.current = hotkey } }
     @Published var handsFreeEnabled: Bool = UserDefaults.standard.object(forKey: "handsFree") as? Bool ?? true { didSet { UserDefaults.standard.set(handsFreeEnabled, forKey: "handsFree") } }
-    @Published var activePresets: Set<PromptPreset> = Config.activePresets { didSet { Config.activePresets = activePresets } }
+    @Published var scriptMode: ScriptMode = Config.scriptMode { didSet { Config.scriptMode = scriptMode } }
+    @Published var styleMode: StyleMode = Config.styleMode { didSet { Config.styleMode = styleMode } }
     @Published var instructionsText: String = Config.instructionsRaw { didSet { Config.instructionsRaw = instructionsText } }
     @Published var dictionaryTerms: [String] = Config.dictionaryTerms
     @Published var snippetItems: [Snippet] = Config.snippets
@@ -904,10 +937,6 @@ final class AppState: ObservableObject {
             launchAtLogin = SMAppService.mainApp.status == .enabled
             lastError = "Launch at login: \(error.localizedDescription)"
         }
-    }
-    func togglePreset(_ preset: PromptPreset) {
-        if activePresets.contains(preset) { activePresets.remove(preset) }
-        else { activePresets.insert(preset) }
     }
     func add(text: String, model: String, app: String? = nil) {
         let e = Entry(date: Date(), text: text, model: model, app: app)
@@ -1107,21 +1136,10 @@ struct MainView: View {
                 }
             }
 
-            CardSection(title: "Quick Presets", trailing: AnyView(
-                Button("Customize…") { st.selectedTab = .personalize; st.personalizeTab = .instructions }.font(.system(size: 11)).buttonStyle(.link)
+            CardSection(title: "Quick Controls", trailing: AnyView(
+                Button("Custom Rules…") { st.selectedTab = .personalize; st.personalizeTab = .instructions }.font(.system(size: 11)).buttonStyle(.link)
             )) {
-                HStack(spacing: 8) {
-                    ForEach(PromptPreset.allCases) { preset in
-                        let on = st.activePresets.contains(preset)
-                        Button(preset.title) { st.togglePreset(preset) }
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 10).padding(.vertical, 5)
-                            .foregroundColor(on ? .black : .white)
-                            .background(on ? Color.white : Color.white.opacity(0.10))
-                            .clipShape(Capsule())
-                            .buttonStyle(.plain)
-                    }
-                }
+                presetControls
             }
 
             CardSection(title: "Try It") {
@@ -1181,21 +1199,30 @@ struct MainView: View {
         }
     }
 
+    private var presetControls: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Text("Output Script").font(.system(size: 12, weight: .medium)).foregroundColor(.secondary).frame(width: 86, alignment: .leading)
+                Picker("", selection: $st.scriptMode) {
+                    ForEach(ScriptMode.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 200)
+                Spacer()
+            }
+            HStack(spacing: 12) {
+                Text("Writing Style").font(.system(size: 12, weight: .medium)).foregroundColor(.secondary).frame(width: 86, alignment: .leading)
+                Picker("", selection: $st.styleMode) {
+                    ForEach(StyleMode.allCases) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 340)
+                Spacer()
+            }
+        }
+    }
+
     private var instructionsPanel: some View {
         CardSection(title: "Prompt Instructions & Presets") {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    ForEach(PromptPreset.allCases) { preset in
-                        let on = st.activePresets.contains(preset)
-                        Button(preset.title) { st.togglePreset(preset) }
-                            .font(.system(size: 11, weight: .medium))
-                            .padding(.horizontal, 9).padding(.vertical, 5)
-                            .foregroundColor(on ? .black : .white)
-                            .background(on ? Color.white : Color.white.opacity(0.10))
-                            .clipShape(Capsule())
-                            .buttonStyle(.plain)
-                    }
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                presetControls
+                Divider().opacity(0.3)
                 Text("Custom instructions (saved automatically to ~/.dscribe/instructions.txt; lines starting with # are ignored):").font(.system(size: 11)).foregroundColor(.secondary)
                 TextEditor(text: $st.instructionsText).font(.system(size: 12, design: .monospaced)).frame(height: 150)
                     .padding(6)
